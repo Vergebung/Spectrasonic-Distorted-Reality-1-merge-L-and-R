@@ -1,0 +1,107 @@
+bash <<'BASH'
+set -euo pipefail
+
+BASES=(
+"/Volumes/Samples/Dropbox/= Samples =/Sample Packs - Old School/Spectrasonic Distorted Reality 1"
+"/Volumes/Samples/Dropbox/= Samples =/Sample Packs - Old School/Sample Packs - Old School/Spectrasonic Distorted Reality 2"
+)
+
+if ! command -v ffmpeg >/dev/null 2>&1; then
+  echo "ffmpeg ist nicht installiert. Installiere mit: brew install ffmpeg"
+  exit 1
+fi
+
+is_right_stem() {
+  local s="$1"
+  case "$s" in
+    *"_R"|*"_r"|*"-R"|*"-r"|*".R"|*".r"|*" R"|*" r"|*"(R)"|*"(r)"|*" Right"|*" right"|*" RIGHT") return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+base_without_R() {
+  local s="$1"
+  s="${s% (R)}"; s="${s% (r)}"
+  s="${s% Right}"; s="${s% right}"; s="${s% RIGHT}"
+  s="${s% R}";    s="${s% r}"
+  s="${s%_R}";    s="${s%_r}"
+  s="${s%-R}";    s="${s%-r}"
+  s="${s%.R}";    s="${s%.r}"
+  printf '%s' "$s"
+}
+
+sanitize_stem() {
+  # trailing Spaces/._- entfernen
+  printf '%s' "$1" | sed -E 's/[[:space:]_.-]+$//'
+}
+
+left_from_R() {
+  local rpath="$1"
+  local dir="${rpath%/*}"
+  local name="${rpath##*/}"
+  local ext="${name##*.}"
+  local stem="${name%.*}"
+  local cand
+
+  # 1) Direkte R->L Ersetzungen; nur akzeptieren, wenn ANDERS als rpath und vorhanden
+  for cand in \
+    "${rpath/_R./_L.}" "${rpath/_r./_L.}" \
+    "${rpath/-R./-L.}" "${rpath/-r./-L.}" \
+    "${rpath/.R./.L.}" "${rpath/.r./.L.}" \
+    "${rpath/ R./ L.}" "${rpath/ r./ L.}" \
+    "${rpath/ (R)./ (L).}" "${rpath/ (r)./ (L).}" \
+    "${rpath/ Right./ Left.}" "${rpath/ right./ Left.}" "${rpath/ RIGHT./ LEFT.}"
+  do
+    [[ "$cand" != "$rpath" && -e "$cand" ]] && { printf '%s' "$cand"; return 0; }
+  done
+
+  # 2) R-Suffix komplett entfernen (Left ohne Suffix) – erst exakt, dann getrimmt
+  local base="$(base_without_R "$stem")"
+  cand="$dir/$base.$ext"
+  [[ "$cand" != "$rpath" && -e "$cand" ]] && { printf '%s' "$cand"; return 0; }
+
+  base="$(sanitize_stem "$base")"
+  cand="$dir/$base.$ext"
+  [[ "$cand" != "$rpath" && -e "$cand" ]] && { printf '%s' "$cand"; return 0; }
+
+  return 1
+}
+
+for BASE in "${BASES[@]}"; do
+  echo ">> $BASE"
+  # Nur WAV/AIFF (erweitere bei Bedarf)
+  find -E "$BASE" -maxdepth 1 -type f -iregex '.*\.(wav|aif|aiff)$' -print0 |
+  while IFS= read -r -d $'\0' FILE; do
+    NAME="${FILE##*/}"; STEM="${NAME%.*}"; EXT="${NAME##*.}"
+    is_right_stem "$STEM" || continue
+
+    LFILE="$(left_from_R "$FILE" || true)"
+    if [[ -z "${LFILE:-}" ]]; then
+      echo "   ! Kein Left-Pendant gefunden für: $NAME"
+      continue
+    fi
+
+    BASENAME_RAW="$(base_without_R "$STEM")"
+    BASENAME="$(sanitize_stem "$BASENAME_RAW")"
+    OUT="$BASE/$BASENAME.$EXT"
+
+    if [[ -e "$OUT" ]]; then
+      i=1
+      while [[ -e "$BASE/${BASENAME}_stereo_$i.$EXT" ]]; do ((i++)); done
+      OUT="$BASE/${BASENAME}_stereo_$i.$EXT"
+    fi
+
+    echo "   + Merge: '$(basename "$LFILE")' + '$(basename "$FILE")' → '$(basename "$OUT")'"
+    ffmpeg -hide_banner -loglevel error -y \
+      -i "$LFILE" -i "$FILE" \
+      -filter_complex "[0:a][1:a]amerge=inputs=2" -ac 2 \
+      -c:a pcm_s24le "$OUT"
+
+    if [[ -s "$OUT" ]]; then
+      rm -f "$LFILE" "$FILE"
+    else
+      echo "   ! Fehler bei '$OUT', Originale behalten."
+    fi
+  done
+done
+BASH
